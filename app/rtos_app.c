@@ -137,9 +137,7 @@ static void publish_flow_to_protocols(const flow_sample_t *sample, bool bus_off,
     (void)frame;
 #endif
 #if FEATURE_DRONECAN
-    if (!bus_off && !dronecan_publish_flow(sample)) {
-        health_update(HEALTH_CAN_TX_OVERFLOW, 0U);
-    }
+    if (!bus_off) (void)dronecan_publish_flow(sample);
 #else
     (void)bus_off;
 #endif
@@ -159,9 +157,7 @@ static void publish_range_to_protocols(const range_sample_t *sample, bool bus_of
     (void)frame;
 #endif
 #if FEATURE_DRONECAN
-    if (!bus_off && !dronecan_publish_range(sample)) {
-        health_update(HEALTH_CAN_TX_OVERFLOW, 0U);
-    }
+    if (!bus_off) (void)dronecan_publish_range(sample);
 #else
     (void)bus_off;
 #endif
@@ -227,9 +223,11 @@ static void communication_task(void *argument)
         if (platform_take_can_rx_overflow()) {
             health_update(HEALTH_CAN_RX_OVERFLOW, 0U);
         }
-        dronecan_poll(now, health_snapshot());
-        if (dronecan_take_tx_overflow()) {
-            health_update(HEALTH_CAN_TX_OVERFLOW, 0U);
+        const health_flags_t health = health_snapshot();
+        const bool tx_warning = dronecan_poll(now, health);
+        if (tx_warning != ((health & HEALTH_CAN_TX_OVERFLOW) != 0U)) {
+            health_update(tx_warning ? HEALTH_CAN_TX_OVERFLOW : 0U,
+                          tx_warning ? 0U : HEALTH_CAN_TX_OVERFLOW);
         }
 #endif
         (void)xEventGroupSetBits(heartbeat_events, HEARTBEAT_COMMUNICATION);
@@ -248,6 +246,7 @@ static void flow_task(void *argument)
     pmw3901_start_init(&pmw, platform_micros());
     uint32_t retry_at_ms = start_ms + SENSOR_RETRY_MS;
     uint32_t health_check_at_ms = start_ms + PMW3901_HEALTH_CHECK_MS;
+    bool burst_read = false;
     periodic_task_t publisher;
     periodic_task_init(&publisher, start_ms, 1000U / MSP_FLOW_HZ);
 
@@ -257,6 +256,12 @@ static void flow_task(void *argument)
         const uint32_t now_ms = platform_millis();
         const uint32_t now_us = platform_micros();
 
+        const bool publish = periodic_task_due(&publisher, now_ms);
+        /* MOTION may stay idle on a stationary surface. Sample SQUAL once
+         * per otherwise empty window and recover from a missed edge. */
+        if (publish && !burst_read && irq_count == 0U) {
+            irq_count = 1U;
+        }
         if (irq_count > 8U) {
             irq_count = 8U;
         }
@@ -264,7 +269,8 @@ static void flow_task(void *argument)
             pmw_motion_t motion;
             if (pmw3901_read_motion(&motion)) {
                 pmw3901_accumulate(&pmw, &motion);
-                signal_activity(LED_PMW);
+                burst_read = true;
+                if (motion.motion) signal_activity(LED_PMW);
             } else {
                 health_update(HEALTH_PMW_FAULT, 0U);
                 set_ready(APP_READY_FLOW, false);
@@ -303,7 +309,8 @@ static void flow_task(void *argument)
             }
         }
 
-        if (periodic_task_due(&publisher, now_ms)) {
+        if (publish) {
+            burst_read = false;
             flow_sample_t sample;
             pmw3901_publish(&pmw, platform_micros(), &sample);
             (void)xQueueOverwrite(flow_queue, &sample);

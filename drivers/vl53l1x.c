@@ -19,7 +19,11 @@ void tof_begin(tof_t *t, uint32_t now)
     platform_tof_xshut(false); t->state=TOF_BOOT_WAIT; t->deadline_ms=now+2U; t->timeout_ms=0U; t->init_index=0U; t->irq_pending=false;
 }
 
-void tof_irq_notify(tof_t *t) { t->irq_pending=true; }
+void tof_irq_notify(tof_t *t)
+{
+    /* Calibration is polled and cleared separately from continuous results. */
+    if (t->state == TOF_RUNNING) t->irq_pending = true;
+}
 
 static bool configure_continuous(void)
 {

@@ -32,6 +32,9 @@ static void test_msp(void)
 
 static uint32_t fake_micros;
 static bool fake_can_tx_enabled=true;
+static bool fake_can_sent;
+static bool fake_bus_off;
+static struct uavcan_protocol_NodeStatus last_status;
 static uint8_t spi_rx[16];
 static size_t spi_rx_length,spi_rx_index;
 static bool spi_transfer_ok=true;
@@ -45,7 +48,74 @@ static void test_dronecan(void)
     assert(dronecan_range_reading_type(RANGE_STATUS_TOO_CLOSE)==2U&&dronecan_range_reading_type(RANGE_STATUS_TOO_FAR)==3U&&dronecan_range_reading_type(RANGE_STATUS_FAULT)==0U);
     assert(dronecan_encode_node_status(7U,HEALTH_CAN_BUS_OFF,&p));t=transfer_from(p.data,p.length);struct uavcan_protocol_NodeStatus ns;assert(!uavcan_protocol_NodeStatus_decode(&t,&ns));assert(ns.uptime_sec==7U&&ns.health==3U&&ns.vendor_specific_status_code==HEALTH_CAN_BUS_OFF);
     assert(dronecan_encode_node_status(8U,HEALTH_RTOS_STACK_LOW,&p));t=transfer_from(p.data,p.length);assert(!uavcan_protocol_NodeStatus_decode(&t,&ns));assert(ns.health==2U&&ns.vendor_specific_status_code==HEALTH_RTOS_STACK_LOW);
-    fake_micros=0U;fake_can_tx_enabled=false;dronecan_init();bool saturated=false;for(unsigned i=0;i<100U;i++)if(!dronecan_publish_flow(&f)){saturated=true;break;}assert(saturated);assert(dronecan_take_tx_overflow());assert(!dronecan_take_tx_overflow());fake_micros=200000U;dronecan_poll(200U,HEALTH_CAN_TX_OVERFLOW);assert(dronecan_publish_flow(&f));fake_can_tx_enabled=true;dronecan_poll(201U,0U);
+}
+
+static void saturate_can(void)
+{
+    const flow_sample_t f = {.valid = true, .quality = 80U};
+    for (unsigned i = 0; i < 100U; ++i) {
+        if (!dronecan_publish_flow(&f)) return;
+    }
+    assert(false);
+}
+
+static bool poll_can(uint32_t ms, bool completed, health_flags_t health)
+{
+    fake_micros = ms * 1000U;
+    fake_can_sent = completed;
+    return dronecan_poll(ms, health);
+}
+
+static void test_tx_recovery(void)
+{
+    const health_flags_t warning = HEALTH_CAN_TX_OVERFLOW;
+    const flow_sample_t flow = {.valid = true};
+    fake_micros = 0U;
+    dronecan_init();
+    fake_can_tx_enabled = false;
+    saturate_can();
+    assert(poll_can(0U, true, 0U));
+    /* Stale frames expire and space becomes available without any CAN ACK. */
+    assert(poll_can(200U, false, warning));
+    assert(dronecan_publish_flow(&flow));
+    assert(poll_can(1500U, false, warning));
+    fake_can_tx_enabled = true;
+    assert(poll_can(1501U, false, warning));
+    assert(poll_can(2500U, false, warning));
+    assert(last_status.health == UAVCAN_PROTOCOL_NODESTATUS_HEALTH_WARNING);
+    assert(last_status.vendor_specific_status_code == warning);
+    /* One success, followed by silence, cannot clear a warning. */
+    assert(poll_can(2501U, true, warning));
+    assert(poll_can(3600U, true, warning));
+    for (uint32_t ms = 3620U; ms < 4600U; ms += 20U) {
+        assert(poll_can(ms, true, warning));
+    }
+    saturate_can();
+    assert(poll_can(4600U, true, warning));
+    for (uint32_t ms = 4620U; ms < 5620U; ms += 20U) {
+        assert(poll_can(ms, true, warning));
+    }
+    fake_bus_off = true;
+    assert(poll_can(5620U, true, warning));
+    fake_bus_off = false;
+    for (uint32_t ms = 5640U; ms < 6640U; ms += 20U) {
+        assert(poll_can(ms, true, warning));
+    }
+    assert(!poll_can(6640U, true, warning));
+    assert(!poll_can(7700U, true, HEALTH_PMW_FAULT));
+    assert(last_status.vendor_specific_status_code == HEALTH_PMW_FAULT);
+    assert(!poll_can(8800U, true, 0U));
+    assert(last_status.health == UAVCAN_PROTOCOL_NODESTATUS_HEALTH_OK);
+    assert(last_status.vendor_specific_status_code == 0U);
+
+    /* A fresh overflow must latch again, including across the ms wrap. */
+    const uint32_t start = UINT32_MAX - 500U;
+    saturate_can();
+    assert(poll_can(start - 1U, true, 0U));
+    for (uint32_t delta = 0U; delta < CAN_TX_OVERFLOW_CLEAR_MS; delta += 20U) {
+        assert(poll_can(start + delta, true, warning));
+    }
+    assert(!poll_can(start + CAN_TX_OVERFLOW_CLEAR_MS, true, warning));
 }
 
 static void test_math_and_time(void)
@@ -65,14 +135,52 @@ static void test_state_machines(void)
 {
     activity_init();activity_pulse(LED_PMW,100U);assert(led_state[LED_PMW]);activity_step(129U);assert(led_state[LED_PMW]);activity_step(130U);assert(!led_state[LED_PMW]);
     can_recovery_t c;can_recovery_init(&c);assert(!can_recovery_step(&c,true,0xFFFFFF00U,1000U));assert(!can_recovery_step(&c,true,500U,1000U));assert(can_recovery_step(&c,true,744U,1000U));assert(!can_recovery_step(&c,false,745U,1000U));
-    tof_t tof;range_sample_t sample;bool fresh;tof_init_error=-1;tof_begin(&tof,100U);assert(!tof_enabled);assert(!tof_step(&tof,102U,&sample,&fresh)&&tof_enabled);assert(!tof_step(&tof,105U,&sample,&fresh)&&fresh&&sample.status==RANGE_STATUS_FAULT);assert(!tof_step(&tof,1104U,&sample,&fresh));assert(!tof_step(&tof,1105U,&sample,&fresh)&&tof_enabled);tof_init_error=0;for(unsigned i=0;i<91U;i++)assert(!tof_step(&tof,1108U,&sample,&fresh));assert(tof_step(&tof,1109U,&sample,&fresh));tof_result.Status=0U;tof_result.Distance=1000U;tof_irq_notify(&tof);assert(tof_step(&tof,1110U,&sample,&fresh)&&fresh&&sample.status==RANGE_STATUS_VALID&&sample.distance_mm==1000);assert(tof_step(&tof,1209U,&sample,&fresh)&&!fresh);assert(!tof_step(&tof,1210U,&sample,&fresh)&&fresh&&sample.status==RANGE_STATUS_FAULT);
+    tof_t tof;
+    range_sample_t sample;
+    bool fresh;
+    tof_init_error = -1;
+    tof_begin(&tof, 100U);
+    assert(!tof_enabled);
+    assert(!tof_step(&tof, 102U, &sample, &fresh) && tof_enabled);
+    assert(!tof_step(&tof, 105U, &sample, &fresh) && fresh && sample.status == RANGE_STATUS_FAULT);
+    assert(!tof_step(&tof, 1104U, &sample, &fresh));
+    assert(!tof_step(&tof, 1105U, &sample, &fresh) && tof_enabled);
+    tof_init_error = 0;
+    for (unsigned i = 0; i < 91U; i++) assert(!tof_step(&tof, 1108U, &sample, &fresh));
+    assert(tof.state == TOF_CALIBRATING);
+    tof_irq_notify(&tof);
+    assert(tof_step(&tof, 1109U, &sample, &fresh) && !fresh);
+    tof_result.Status = 0U;
+    tof_result.Distance = 1000U;
+    tof_irq_notify(&tof);
+    assert(tof_step(&tof, 1110U, &sample, &fresh) && fresh &&
+           sample.status == RANGE_STATUS_VALID && sample.distance_mm == 1000);
+    assert(tof_step(&tof, 1209U, &sample, &fresh) && !fresh);
+    assert(!tof_step(&tof, 1210U, &sample, &fresh) && fresh && sample.status == RANGE_STATUS_FAULT);
     status_led_step(0U,HEALTH_RTOS_STACK_LOW,false);assert(ws_r==64U&&ws_g==16U&&ws_b==0U);
 }
-int main(void){test_msp();test_dronecan();test_math_and_time();test_state_machines();puts("FlowCAN host tests: PASS");return 0;}
+int main(void){test_msp();test_dronecan();test_tx_recovery();test_math_and_time();test_state_machines();puts("FlowCAN host tests: PASS");return 0;}
 
 /* Hardware symbols referenced by drivers/dronecan are not executed in host tests. */
 uint32_t platform_millis(void){return fake_micros/1000U;}uint32_t platform_micros(void){return fake_micros;}void platform_delay_us(uint32_t us){(void)us;}void platform_pmw_cs(bool a){(void)a;}void platform_pmw_reset(bool a){(void)a;}bool platform_spi_transfer(uint8_t v,uint8_t *received){if(!spi_transfer_ok)return false;*received=spi_rx_index<spi_rx_length?spi_rx[spi_rx_index++]:v;return true;}
-bool platform_can_tx(const CanardCANFrame *f){(void)f;return fake_can_tx_enabled;}bool platform_can_rx_pop(CanardCANFrame *f,uint64_t *t){(void)f;(void)t;return false;}bool platform_can_bus_off(void){return false;}
+bool platform_can_tx(const CanardCANFrame *f)
+{
+    if (!fake_can_tx_enabled) return false;
+    if (((f->id >> 8U) & 0xFFFFU) == UAVCAN_PROTOCOL_NODESTATUS_ID) {
+        assert(f->data_len == 8U);
+        CanardRxTransfer transfer = transfer_from(f->data, 7U);
+        assert(!uavcan_protocol_NodeStatus_decode(&transfer, &last_status));
+    }
+    return true;
+}
+bool platform_take_can_tx_success(void)
+{
+    const bool success = fake_can_sent;
+    fake_can_sent = false;
+    return success;
+}
+bool platform_can_rx_pop(CanardCANFrame *f,uint64_t *t){(void)f;(void)t;return false;}
+bool platform_can_bus_off(void){return fake_bus_off;}
 void platform_activity_led(activity_led_t led,bool on){led_state[(unsigned)led]=on;}void platform_tof_xshut(bool enabled){tof_enabled=enabled;}
 bool platform_ws2812_busy(void){return false;}bool platform_ws2812_start(uint8_t r,uint8_t g,uint8_t b){ws_r=r;ws_g=g;ws_b=b;return true;}
 const uint8_t VL51L1X_DEFAULT_CONFIGURATION[91]={0};

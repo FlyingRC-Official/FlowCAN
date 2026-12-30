@@ -19,7 +19,7 @@ FlowCAN RTOS is a C11 FreeRTOS firmware for a combined PMW3901 optical-flow and 
 |---|---:|---|
 | PMW3901 CS / SCK / MISO / MOSI | PA4 / PA5 / PA6 / PA7 | SPI1 mode 3 |
 | PMW3901 reset / motion | PB0 / PB1 | Motion falling-edge EXTI; ISR only queues work |
-| VL53L1X XSHUT / GPIO1 | PB5 / PB8 | GPIO1 falling-edge EXTI |
+| VL53L1X XSHUT / GPIO1 | PB5 / PB8 | GPIO1 rising-edge EXTI (ULD active high) |
 | VL53L1X SCL / SDA | PB6 / PB7 | I2C1, 400 kHz; external pull-ups required |
 | MSP TX / RX | PA9 / PA10 | USART1, 115200 8N1 |
 | CAN RX / TX | PA11 / PA12 | External CAN transceiver required |
@@ -94,6 +94,7 @@ For INAV, connect the module UART to a serial port configured for MSP sensor inp
 - 2 KiB libcanard arena and fixed 16-frame hardware RX queue; no heap.
 - Status/GetNodeInfo use high priority. Periodic sensor messages are low priority and are not queued while Bus-Off is active.
 - Bus-Off sets the health flag, discards queued transmissions, waits one second, and reinitializes CAN.
+- TX pressure (vendor bit 5, `0x0020`) clears automatically after 1 s of successful CAN mailbox completions with a drained libcanard queue. Another overflow, Bus-Off or a gap over 100 ms between these observations restarts recovery. Expiring queued frames alone cannot clear the warning. The next NodeStatus reports the updated health.
 
 The flow message contains radians integrated over the real sample interval. Because the board has no gyro, both `rate_gyro_integral` fields are IEEE-754 `NaN`, meaning unavailable. PX4 handles non-finite gyro integrals as unavailable. The current ArduPilot HereFlow DroneCAN backend does not make the same check, so this firmware does **not** claim ArduPilot DroneCAN optical-flow fusion; use MSP for that. Node discovery, decoding, and DroneCAN range remain in scope.
 
@@ -117,7 +118,7 @@ The 16-bit NodeStatus vendor code exposes:
 
 ## Sensors and reliability
 
-PMW3901 initialization verifies Product ID `0x49` and inverse ID `0xB6`, then applies the pinned Bitcraze MIT register sequence. Motion EXTI only notifies the optical-flow task; Motion Burst is read and accumulated there before publication clears the accumulator.
+PMW3901 initialization verifies Product ID `0x49` and inverse ID `0xB6`, then applies the pinned Bitcraze MIT register sequence. Motion EXTI notifies the optical-flow task, which reads and accumulates Motion Burst. If no burst was read during a 20 ms window, the task reads one before publishing to refresh quality and catch missed motion.
 
 VL53L1X uses the ST ULD core in long continuous mode with a 20 ms timing budget and 25 ms inter-measurement period (40 Hz target). Every I2C phase has a 5 ms deadline; failures issue STOP and reset/reinitialize I2C1. If no fresh sample arrives for 100 ms, distance is invalidated, the device is shut down, and a staged one-second retry begins; stale distance is never relabeled as valid.
 

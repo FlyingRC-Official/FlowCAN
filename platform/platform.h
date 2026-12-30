@@ -24,6 +24,7 @@ bool platform_uart_tx(const uint8_t *data, size_t length);
 bool platform_uart_rx_pop(uint8_t *byte);
 
 bool platform_can_tx(const CanardCANFrame *frame);
+bool platform_take_can_tx_success(void);
 bool platform_can_rx_pop(CanardCANFrame *frame, uint64_t *timestamp_us);
 bool platform_can_bus_off(void);
 void platform_can_reinit(void);

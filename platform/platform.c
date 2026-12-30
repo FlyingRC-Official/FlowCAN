@@ -77,7 +77,17 @@ static void init_gpio(void)
 static void init_exti(void)
 {
     gpio_exint_line_config(GPIO_PORT_SOURCE_GPIOB,GPIO_PINS_SOURCE1);gpio_exint_line_config(GPIO_PORT_SOURCE_GPIOB,GPIO_PINS_SOURCE8);
-    exint_init_type e;exint_default_para_init(&e);e.line_mode=EXINT_LINE_INTERRUPUT;e.line_polarity=EXINT_TRIGGER_FALLING_EDGE;e.line_enable=TRUE;e.line_select=EXINT_LINE_1;exint_init(&e);e.line_select=EXINT_LINE_8;exint_init(&e);
+    exint_init_type e;
+    exint_default_para_init(&e);
+    e.line_mode = EXINT_LINE_INTERRUPUT;
+    e.line_enable = TRUE;
+    e.line_polarity = EXINT_TRIGGER_FALLING_EDGE;
+    e.line_select = EXINT_LINE_1;
+    exint_init(&e);
+    /* ST ULD register 0x30 defaults to 0x01: data ready is active high. */
+    e.line_polarity = EXINT_TRIGGER_RISING_EDGE;
+    e.line_select = EXINT_LINE_8;
+    exint_init(&e);
     nvic_irq_enable(EXINT1_IRQn,6U,0U);nvic_irq_enable(EXINT9_5_IRQn,6U,0U);
 }
 static void init_spi(void)
@@ -104,7 +114,11 @@ static void init_can(void)
 }
 static void init_timers(void)
 {
-    crm_periph_clock_enable(CRM_TMR2_PERIPH_CLOCK,TRUE);tmr_base_init(TMR2,0xFFFFFFFFUL,(SYSCLK_HZ/TMR2_HZ)-1U);tmr_32_bit_function_enable(TMR2,TRUE);tmr_counter_enable(TMR2,TRUE);
+    crm_periph_clock_enable(CRM_TMR2_PERIPH_CLOCK, TRUE);
+    /* Writing PR before enabling plus mode discards its upper 16 bits. */
+    tmr_32_bit_function_enable(TMR2, TRUE);
+    tmr_base_init(TMR2, UINT32_MAX, (SYSCLK_HZ / TMR2_HZ) - 1U);
+    tmr_counter_enable(TMR2, TRUE);
 #if FEATURE_WS2812
     crm_periph_clock_enable(CRM_TMR1_PERIPH_CLOCK,TRUE);tmr_base_init(TMR1,179U,0U);tmr_output_config_type o;tmr_output_default_para_init(&o);o.oc_mode=TMR_OUTPUT_CONTROL_PWM_MODE_A;o.oc_output_state=TRUE;o.oc_polarity=TMR_OUTPUT_ACTIVE_HIGH;tmr_output_channel_config(TMR1,TMR_SELECT_CHANNEL_1,&o);tmr_channel_enable(TMR1,TMR_SELECT_CHANNEL_1,TRUE);tmr_output_enable(TMR1,TRUE);
     crm_periph_clock_enable(CRM_DMA1_PERIPH_CLOCK,TRUE);dma_flexible_config(DMA1,FLEX_CHANNEL2,DMA_FLEXIBLE_TMR1_OVERFLOW);dma_init_type d;dma_default_para_init(&d);d.buffer_size=WS_BITS;d.direction=DMA_DIR_MEMORY_TO_PERIPHERAL;d.memory_base_addr=(uint32_t)ws_dma;d.memory_data_width=DMA_MEMORY_DATA_WIDTH_HALFWORD;d.memory_inc_enable=TRUE;d.peripheral_base_addr=(uint32_t)&TMR1->c1dt;d.peripheral_data_width=DMA_PERIPHERAL_DATA_WIDTH_HALFWORD;d.peripheral_inc_enable=FALSE;d.priority=DMA_PRIORITY_MEDIUM;d.loop_mode_enable=FALSE;dma_init(DMA1_CHANNEL2,&d);dma_interrupt_enable(DMA1_CHANNEL2,DMA_FDT_INT,TRUE);tmr_dma_request_enable(TMR1,TMR_OVERFLOW_DMA_REQUEST,TRUE);nvic_irq_enable(DMA1_Channel2_IRQn,8U,0U);
@@ -159,6 +173,18 @@ bool platform_uart_tx(const uint8_t *data,size_t len)
 }
 bool platform_uart_rx_pop(uint8_t *b){if(urx_tail==urx_head)return false;*b=uart_rx[urx_tail];urx_tail=(uint16_t)((urx_tail+1U)%UART_RING_SIZE);return true;}
 bool platform_can_tx(const CanardCANFrame *f){if(f==NULL||f->data_len>CANARD_CAN_FRAME_MAX_DATA_LEN||(f->id&CANARD_CAN_FRAME_EFF)==0U)return false;can_tx_message_type t={0};t.id_type=CAN_ID_EXTENDED;t.extended_id=f->id&CANARD_CAN_EXT_ID_MASK;t.frame_type=CAN_TFT_DATA;t.dlc=f->data_len;memcpy(t.data,f->data,f->data_len);return can_message_transmit(CAN1,&t)!=CAN_TX_STATUS_NO_EMPTY;}
+bool platform_take_can_tx_success(void)
+{
+    /* TMxTSF is one bit above TMxTCF. Acknowledge only sampled completions
+     * (write-one-to-clear), never the mailbox cancellation bits. */
+    const uint32_t status = CAN1->tsts;
+    const uint32_t done = status & (CAN_TSTS_TM0TCF_VAL | CAN_TSTS_TM1TCF_VAL |
+                                    CAN_TSTS_TM2TCF_VAL);
+    if (done != 0U) {
+        CAN1->tsts = done;
+    }
+    return (done & (status >> 1U)) != 0U;
+}
 bool platform_can_rx_pop(CanardCANFrame *f,uint64_t *ts){if(can_tail==can_head)return false;*f=can_rx[can_tail].frame;*ts=can_rx[can_tail].timestamp;can_tail=(uint8_t)((can_tail+1U)%CAN_RING_SIZE);return true;}
 bool platform_can_bus_off(void){return can_flag_get(CAN1,CAN_BOF_FLAG)==SET;}void platform_can_reinit(void){nvic_irq_disable(CAN1_RX0_IRQn);nvic_irq_disable(CAN1_SE_IRQn);can_reset(CAN1);can_head=0U;can_tail=0U;can_activity=false;init_can();}
 static bool take_flag(volatile bool *flag){uint32_t primask=__get_PRIMASK();__disable_irq();bool value=*flag;*flag=false;if(primask==0U)__enable_irq();return value;}

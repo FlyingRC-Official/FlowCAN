@@ -19,6 +19,10 @@ static uint8_t tid_flow;
 static uint8_t tid_range;
 static health_flags_t current_health;
 static bool tx_overflow_pending;
+static bool tx_warning;
+static bool tx_recovering;
+static uint32_t tx_recovery_start_ms;
+static uint32_t tx_last_progress_ms;
 static uint32_t clock_last_us;
 static uint64_t clock_extended_us;
 static uint64_t next_cleanup_us;
@@ -185,6 +189,8 @@ void dronecan_init(void)
     tid_range = 0U;
     current_health = 0U;
     tx_overflow_pending = false;
+    tx_warning = false;
+    tx_recovering = false;
     clock_last_us = platform_micros();
     clock_extended_us = 0U;
     next_cleanup_us = 0U;
@@ -227,8 +233,11 @@ static bool broadcast(uint64_t signature,
 bool dronecan_publish_flow(const flow_sample_t *sample)
 {
     dronecan_payload_t payload;
-    return dronecan_encode_flow(sample, &payload) &&
-           broadcast(COM_HEX_EQUIPMENT_FLOW_MEASUREMENT_SIGNATURE,
+    if (!dronecan_encode_flow(sample, &payload)) {
+        tx_overflow_pending = true;
+        return false;
+    }
+    return broadcast(COM_HEX_EQUIPMENT_FLOW_MEASUREMENT_SIGNATURE,
                      COM_HEX_EQUIPMENT_FLOW_MEASUREMENT_ID,
                      &tid_flow,
                      CANARD_TRANSFER_PRIORITY_LOW,
@@ -238,23 +247,49 @@ bool dronecan_publish_flow(const flow_sample_t *sample)
 bool dronecan_publish_range(const range_sample_t *sample)
 {
     dronecan_payload_t payload;
-    return dronecan_encode_range(sample, &payload) &&
-           broadcast(UAVCAN_EQUIPMENT_RANGE_SENSOR_MEASUREMENT_SIGNATURE,
+    if (!dronecan_encode_range(sample, &payload)) {
+        tx_overflow_pending = true;
+        return false;
+    }
+    return broadcast(UAVCAN_EQUIPMENT_RANGE_SENSOR_MEASUREMENT_SIGNATURE,
                      UAVCAN_EQUIPMENT_RANGE_SENSOR_MEASUREMENT_ID,
                      &tid_range,
                      CANARD_TRANSFER_PRIORITY_LOW,
                      &payload);
 }
 
-bool dronecan_take_tx_overflow(void)
+static bool update_tx_warning(uint32_t now_ms, bool bus_off, bool sent)
 {
-    const bool pending = tx_overflow_pending;
-    tx_overflow_pending = false;
-    return pending;
+    if (tx_overflow_pending || bus_off) {
+        tx_warning = tx_warning || tx_overflow_pending;
+        tx_overflow_pending = false;
+        tx_recovering = false;
+        return tx_warning;
+    }
+    if (!tx_warning) return false;
+
+    if (tx_recovering && elapsed_u32(now_ms, tx_last_progress_ms) > CAN_TX_PROGRESS_TIMEOUT_MS) {
+        tx_recovering = false;
+    }
+    /* A queue flushed by deadline expiry or Bus-Off is not proof of recovery. */
+    if (sent && canardPeekTxQueue(&canard) == NULL) {
+        if (!tx_recovering) {
+            tx_recovery_start_ms = now_ms;
+            tx_recovering = true;
+        }
+        tx_last_progress_ms = now_ms;
+        if (elapsed_u32(now_ms, tx_recovery_start_ms) >= CAN_TX_OVERFLOW_CLEAR_MS) {
+            tx_warning = false;
+            tx_recovering = false;
+        }
+    }
+    return tx_warning;
 }
 
-void dronecan_poll(uint32_t now_ms, health_flags_t health)
+bool dronecan_poll(uint32_t now_ms, health_flags_t health)
 {
+    const bool sent = platform_take_can_tx_success();
+    if (tx_overflow_pending) health |= HEALTH_CAN_TX_OVERFLOW;
     current_health = health;
     const uint64_t now_us = monotonic_us();
     if (now_us >= next_cleanup_us) {
@@ -275,7 +310,7 @@ void dronecan_poll(uint32_t now_ms, health_flags_t health)
         while (canardPeekTxQueue(&canard) != NULL) {
             canardPopTxQueue(&canard);
         }
-        return;
+        return update_tx_warning(now_ms, true, sent);
     }
 
     if (time_reached_u32(now_ms, next_status_ms)) {
@@ -298,4 +333,5 @@ void dronecan_poll(uint32_t now_ms, health_flags_t health)
         }
         canardPopTxQueue(&canard);
     }
+    return update_tx_warning(now_ms, (health & HEALTH_CAN_BUS_OFF) != 0U, sent);
 }
